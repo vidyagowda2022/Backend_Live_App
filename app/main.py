@@ -1,0 +1,41 @@
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import asyncpg
+import redis.asyncio as redis
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.routes import router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.db = await asyncpg.create_pool(os.environ["DATABASE_URL"])
+    app.state.redis = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+    await app.state.db.execute((Path(__file__).parent / "schema.sql").read_text())
+    yield
+    await app.state.db.close()
+    await app.state.redis.aclose()
+
+
+app = FastAPI(title="Tomato Live", lifespan=lifespan)
+app.include_router(router, prefix="/api")
+
+
+# One consistent error shape for every failure
+def error(status: int, message: str):
+    return JSONResponse({"error": {"code": status, "message": message}}, status_code=status)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    return error(exc.status_code, str(exc.detail))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    return error(422, "Invalid input")
