@@ -1,3 +1,4 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.dispatch import worker
 from app.routes import router
 
 
@@ -17,7 +19,10 @@ async def lifespan(app: FastAPI):
     app.state.db = await asyncpg.create_pool(os.environ["DATABASE_URL"])
     app.state.redis = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
     await app.state.db.execute((Path(__file__).parent / "schema.sql").read_text())
+    task = asyncio.create_task(worker(app.state.db, app.state.redis))
     yield
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
     await app.state.db.close()
     await app.state.redis.aclose()
 

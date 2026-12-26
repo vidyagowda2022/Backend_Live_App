@@ -152,18 +152,45 @@ async def track_order(order_id: int,
 
 
 @router.post("/riders/{rider_id}/location")
-async def rider_location(rider_id: int, body: Location, user=Depends(own_rider)):
-    todo()
+async def rider_location(rider_id: int, body: Location, request: Request,
+                         user=Depends(own_rider)):
+    redis = request.app.state.redis
+    # overwrite the old position, and remember when we last heard from the rider
+    async with redis.pipeline() as pipe:
+        pipe.geoadd("riders", (body.lng, body.lat, rider_id))
+        pipe.zadd("seen", {str(rider_id): time.time()})
+        await pipe.execute()
+    return {"ok": True}
 
 
 @router.get("/riders/{rider_id}/offers")
-async def list_offers(rider_id: int, user=Depends(own_rider)):
-    todo()
+async def list_offers(rider_id: int, request: Request, user=Depends(own_rider)):
+    rows = await request.app.state.db.fetch(
+        "SELECT id, order_id FROM offers WHERE rider_id = $1 "
+        "AND status = 'PENDING' AND expires_at > now()", rider_id)
+    return {"offers": [{"offer_id": r["id"], "order_id": r["order_id"]} for r in rows]}
 
 
 @router.post("/riders/{rider_id}/offers/{offer_id}/accept")
-async def accept_offer(rider_id: int, offer_id: int, user=Depends(own_rider)):
-    todo()
+async def accept_offer(rider_id: int, offer_id: int, request: Request, user=Depends(own_rider)):
+    # one transaction: all three updates succeed, or none of them do
+    async with request.app.state.db.acquire() as db, db.transaction():
+        order_id = await db.fetchval(
+            "UPDATE offers SET status = 'ACCEPTED' WHERE id = $1 AND rider_id = $2 "
+            "AND status = 'PENDING' AND expires_at > now() RETURNING order_id",
+            offer_id, rider_id)
+        if not order_id:
+            raise HTTPException(409, "Offer expired or not available")
+        if not await db.fetchval(
+                "UPDATE users SET active_orders = active_orders + 1 "
+                "WHERE id = $1 AND active_orders < capacity RETURNING id", rider_id):
+            raise HTTPException(409, "You are full")
+        order = await db.fetchrow(
+            "UPDATE orders SET rider_id = $1 WHERE id = $2 AND rider_id IS NULL "
+            "AND status = 'READY' RETURNING *", rider_id, order_id)
+        if not order:
+            raise HTTPException(409, "Order already taken")
+    return order_json(order)
 
 
 def check_signature(header: str, raw: bytes):
