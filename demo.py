@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = "http://127.0.0.1:8000/api"
+BASE = "https://tomato-live-thfy.onrender.com/api"
 
 
 def call(path, body=None, token=None, headers=None):
