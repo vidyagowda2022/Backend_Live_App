@@ -17,7 +17,10 @@ from app.routes import router
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.db = await asyncpg.create_pool(os.environ["DATABASE_URL"])
-    app.state.redis = redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+    # at most 30 connections (free Redis allows 50); extra requests wait their turn
+    pool = redis.BlockingConnectionPool.from_url(
+        os.environ["REDIS_URL"], max_connections=30, decode_responses=True)
+    app.state.redis = redis.Redis.from_pool(pool)
     await app.state.db.execute((Path(__file__).parent / "schema.sql").read_text())
     task = asyncio.create_task(worker(app.state.db, app.state.redis))
     yield

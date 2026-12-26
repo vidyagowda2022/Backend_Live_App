@@ -10,9 +10,11 @@ from typing import Literal
 
 import asyncpg
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.auth import check_password, hash_password, make_token, require
+from app.tracking import events
 
 router = APIRouter()
 
@@ -146,9 +148,17 @@ async def get_order(order_id: int, request: Request,
 
 
 @router.get("/orders/{order_id}/track")
-async def track_order(order_id: int,
-        user=Depends(require("customer", "restaurant", "rider", "admin"))):
-    todo()
+async def track_order(order_id: int, request: Request,
+                      user=Depends(require("customer", "restaurant", "rider", "admin"))):
+    db, redis = request.app.state.db, request.app.state.redis
+    order = await db.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+    if not order:
+        raise HTTPException(404, "Order not found")
+    check_owner(order, user)
+    # SSE: the connection stays open and we keep writing "data: ..." messages into it
+    return StreamingResponse(events(db, redis, order_id, request),
+                             media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @router.post("/riders/{rider_id}/location")

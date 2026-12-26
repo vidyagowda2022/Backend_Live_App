@@ -2,12 +2,13 @@
 import hashlib
 import hmac
 import json
+import os
 import random
 import time
 import urllib.error
 import urllib.request
 
-BASE = "https://tomato-live-thfy.onrender.com/api"
+BASE = os.environ.get("BASE", "https://tomato-live-thfy.onrender.com/api")
 
 
 def call(path, body=None, token=None, headers=None):
@@ -22,6 +23,16 @@ def call(path, body=None, token=None, headers=None):
             return res.status, json.load(res)
     except urllib.error.HTTPError as e:
         return e.code, json.load(e)
+
+
+def track(order_id, token):
+    """Read the first live update from the tracking stream."""
+    req = urllib.request.Request(f"{BASE}/orders/{order_id}/track",
+                                 headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(req, timeout=90) as stream:
+        for line in stream:
+            if line.startswith(b"data:"):
+                return json.loads(line[5:])
 
 
 # a random spot, so riders from earlier runs are not nearby
@@ -63,6 +74,12 @@ print("5. offered to rider", rider["id"])
 path = f"/riders/{rider['id']}/offers/{offer['offer_id']}/accept"
 print("6. accept:", call(path, {}, rider["token"])[0], "| accept again:",
       call(path, {}, rider["token"])[0], "(409 is correct)")
+# start the rider about 2 km away, then move closer: the ETA should drop
+for label, offset in (("far", 0.02), ("near", 0.002)):
+    call(f"/riders/{rider['id']}/location",
+         {"lat": spot["lat"] + offset, "lng": spot["lng"]}, rider["token"])
+    update = track(order["id"], customer["token"])
+    print(f"   tracking ({label}): {update['status']}, ETA {update['eta_minutes']} min")
 for status in ("PICKED_UP", "DELIVERED"):
     _, order = call(f"/orders/{order['id']}/status", {"status": status}, rider["token"])
     print("7.", order.get("status", order))
