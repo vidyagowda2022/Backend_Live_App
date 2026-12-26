@@ -1,10 +1,15 @@
-"""All routes. Each returns 501 until we build it."""
+"""All routes. Unbuilt ones return 501."""
+import hashlib
+import hmac
+import json
 import os
 import random
+import time
+from decimal import Decimal
 from typing import Literal
 
 import asyncpg
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app.auth import check_password, hash_password, make_token, require
@@ -56,22 +61,88 @@ class Actors(BaseModel):
     rider_capacity: int = Field(2, ge=1)
 
 
-@router.post("/orders")
-async def create_order(body: NewOrder, idempotency_key: str = Header(),
+# who may move an order: (from, to) -> roles allowed
+MOVES = {
+    ("PLACED", "CANCELLED"): {"customer", "restaurant", "admin"},
+    ("ACCEPTED", "CANCELLED"): {"customer", "restaurant", "admin"},
+    ("ACCEPTED", "READY"): {"restaurant"},
+    ("READY", "PICKED_UP"): {"rider"},
+    ("PICKED_UP", "DELIVERED"): {"rider"},
+}
+# ACCEPTED is missing on purpose: only the payment webhook can set it
+
+
+def order_json(order):
+    return {"id": order["id"], "status": order["status"], "total": float(order["total"]),
+            "restaurant_id": order["restaurant_id"], "rider_id": order["rider_id"]}
+
+
+def check_owner(order, user):
+    column = {"customer": "customer_id", "restaurant": "restaurant_id",
+              "rider": "rider_id"}.get(user["role"])
+    if column and order[column] != user["id"]:
+        raise HTTPException(403, "Not your order")
+
+
+@router.post("/orders", status_code=201)
+async def create_order(body: NewOrder, request: Request, response: Response,
+                       idempotency_key: str = Header(min_length=1),
                        user=Depends(require("customer"))):
-    todo()
+    db = request.app.state.db
+    role = await db.fetchval("SELECT role FROM users WHERE id = $1", body.restaurant_id)
+    if role != "restaurant":
+        raise HTTPException(404, "Restaurant not found")
+    total = Decimal(str(body.total))
+    # the UNIQUE rule in the database makes a repeated key insert nothing
+    order = await db.fetchrow(
+        "INSERT INTO orders (customer_id, restaurant_id, total, idempotency_key) "
+        "VALUES ($1, $2, $3, $4) ON CONFLICT (customer_id, idempotency_key) "
+        "DO NOTHING RETURNING *",
+        user["id"], body.restaurant_id, total, idempotency_key)
+    if not order:
+        order = await db.fetchrow(
+            "SELECT * FROM orders WHERE customer_id = $1 AND idempotency_key = $2",
+            user["id"], idempotency_key)
+        if order["restaurant_id"] != body.restaurant_id or order["total"] != round(total, 2):
+            raise HTTPException(409, "Key already used for a different order")
+        response.status_code = 200
+    return order_json(order)
 
 
 @router.post("/orders/{order_id}/status")
-async def change_status(order_id: int, body: StatusChange,
+async def change_status(order_id: int, body: StatusChange, request: Request,
                         user=Depends(require("restaurant", "rider", "customer", "admin"))):
-    todo()
+    async with request.app.state.db.acquire() as db, db.transaction():
+        # FOR UPDATE locks the row, so two changes cannot happen at once
+        order = await db.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
+        if not order:
+            raise HTTPException(404, "Order not found")
+        check_owner(order, user)
+        allowed = MOVES.get((order["status"], body.status))
+        if allowed is None:
+            raise HTTPException(409, f"Cannot move from {order['status']} to {body.status}")
+        if user["role"] not in allowed:
+            raise HTTPException(403, "Your role cannot make this change")
+        order = await db.fetchrow(
+            "UPDATE orders SET status = $1 WHERE id = $2 RETURNING *", body.status, order_id)
+        if body.status == "DELIVERED":
+            await db.execute(
+                "UPDATE users SET active_orders = active_orders - 1 "
+                "WHERE id = $1 AND active_orders > 0", order["rider_id"])
+    if body.status == "READY":
+        # the dispatch worker (next step) will take it from this queue
+        await request.app.state.redis.rpush("dispatch", order_id)
+    return order_json(order)
 
 
 @router.get("/orders/{order_id}")
-async def get_order(order_id: int,
-        user=Depends(require("customer", "restaurant", "rider", "admin"))):
-    todo()
+async def get_order(order_id: int, request: Request,
+                    user=Depends(require("customer", "restaurant", "rider", "admin"))):
+    order = await request.app.state.db.fetchrow("SELECT * FROM orders WHERE id = $1", order_id)
+    if not order:
+        raise HTTPException(404, "Order not found")
+    check_owner(order, user)
+    return order_json(order)
 
 
 @router.get("/orders/{order_id}/track")
@@ -95,9 +166,49 @@ async def accept_offer(rider_id: int, offer_id: int, user=Depends(own_rider)):
     todo()
 
 
+def check_signature(header: str, raw: bytes):
+    try:
+        parts = dict(item.split("=", 1) for item in header.split(","))
+        sent_at, signature = int(parts["t"]), parts["v1"]
+    except (ValueError, KeyError):
+        raise HTTPException(401, "Bad signature header")
+    expected = hmac.new(os.environ["WEBHOOK_SECRET"].encode(),
+                        f"{parts['t']}.".encode() + raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode(), signature.encode()):
+        raise HTTPException(401, "Invalid signature")
+    if abs(time.time() - sent_at) > 300:
+        raise HTTPException(401, "Signature too old")
+
+
 @router.post("/payments/webhook")
-async def payment_webhook(request: Request, x_signature: str = Header()):
-    todo()
+async def payment_webhook(request: Request, x_signature: str = Header("")):
+    raw = await request.body()  # sign-check the exact bytes received
+    check_signature(x_signature, raw)
+    try:
+        event = json.loads(raw)
+        event_id, kind = str(event["id"]), event["type"]
+        order_id = int(event["data"]["order_id"])
+        amount = Decimal(str(event["data"]["amount"]))
+    except (ValueError, KeyError, TypeError, ArithmeticError):
+        raise HTTPException(400, "Bad event")
+    if kind != "payment.succeeded":
+        return {"ignored": True}
+    # one transaction: if anything fails, the event is not remembered
+    async with request.app.state.db.acquire() as db, db.transaction():
+        order = await db.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", order_id)
+        if not order:
+            raise HTTPException(404, "Order not found")
+        new = await db.fetchval(
+            "INSERT INTO payment_events (id, order_id) VALUES ($1, $2) "
+            "ON CONFLICT DO NOTHING RETURNING id", event_id, order_id)
+        if not new:
+            raise HTTPException(409, "Event already processed")
+        if amount != order["total"]:
+            raise HTTPException(400, "Amount does not match")
+        if order["status"] != "PLACED":
+            raise HTTPException(409, "Order is not waiting for payment")
+        await db.execute("UPDATE orders SET status = 'ACCEPTED' WHERE id = $1", order_id)
+    return {"ok": True}
 
 
 @router.post("/eval/actors")
