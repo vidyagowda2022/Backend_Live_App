@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import support
 from app.auth import check_password, hash_password, make_token, require
 from app.tracking import events
 
@@ -39,6 +40,11 @@ class Signup(BaseModel):
 class Login(BaseModel):
     name: str
     password: str
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    order_id: int | None = None
 
 
 class NewOrder(BaseModel):
@@ -294,5 +300,25 @@ async def login(body: Login, request: Request):
 
 
 @router.post("/support/ask")
-async def support_ask(user=Depends(require("customer", "admin"))):
-    todo()
+async def support_ask(body: Question, request: Request,
+                      user=Depends(require("customer", "admin"))):
+    db = request.app.state.db
+    # which order? the one named, or the customer's latest; never someone else's
+    if body.order_id:
+        order = await db.fetchrow("SELECT * FROM orders WHERE id = $1", body.order_id)
+    else:
+        order = await db.fetchrow(
+            "SELECT * FROM orders WHERE customer_id = $1 ORDER BY id DESC LIMIT 1", user["id"])
+    if not order:
+        raise HTTPException(404, "Order not found")
+    check_owner(order, user)
+    return await support.answer(db, order["id"], body.question)
+
+
+@router.get("/support/delays")
+async def delayed_orders(request: Request, user=Depends(require("admin"))):
+    """For ops: every unfinished order with its delay reason."""
+    db = request.app.state.db
+    rows = await db.fetch("SELECT id FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') "
+                          "ORDER BY id LIMIT 100")
+    return {"orders": [await support.order_facts(db, r["id"]) for r in rows]}

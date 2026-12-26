@@ -80,6 +80,8 @@ for label, offset in (("far", 0.02), ("near", 0.002)):
          {"lat": spot["lat"] + offset, "lng": spot["lng"]}, rider["token"])
     update = track(order["id"], customer["token"])
     print(f"   tracking ({label}): {update['status']}, ETA {update['eta_minutes']} min")
+_, help_ = call("/support/ask", {"question": "Where is my order?"}, customer["token"])
+print(f"   support ({help_['source']}): {help_['answer']}")
 for status in ("PICKED_UP", "DELIVERED"):
     _, order = call(f"/orders/{order['id']}/status", {"status": status}, rider["token"])
     print("7.", order.get("status", order))
