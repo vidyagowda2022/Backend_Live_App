@@ -22,6 +22,46 @@ so dispatch never runs inside an HTTP request.
 | app/tracking.py | SSE and ETA |
 | app/support.py | LLM tool call and delay reasons |
 
+## Data model
+```mermaid
+erDiagram
+  users ||--o{ orders : "customer, restaurant, rider"
+  orders ||--o{ offers : has
+  users ||--o{ offers : receives
+  orders ||--o{ payment_events : has
+  users { int id PK
+    text role
+    text name
+    float lat
+    float lng
+    int capacity
+    int active_orders }
+  orders { int id PK
+    int customer_id FK
+    int restaurant_id FK
+    int rider_id FK
+    text status
+    numeric total
+    text idempotency_key }
+  offers { int id PK
+    int order_id FK
+    int rider_id FK
+    text status
+    timestamptz expires_at }
+  payment_events { text id PK
+    int order_id FK }
+```
+Rider positions live in Redis (`riders` geo set, `seen` last-ping times), not in PostgreSQL.
+
+## Trade-offs
+| Choice | Gain | Cost |
+|---|---|---|
+| Database transaction for accept, not a Redis lock | One source of truth, easy to reason about | Every accept writes to PostgreSQL |
+| Redis list as the queue | Simple, no extra service | A job taken just before a crash is only recovered at restart |
+| SSE, not WebSocket | Simple one-way push | Client cannot send on the same connection |
+| Worker inside the web process | One deployable | Pauses when the free service sleeps |
+| Fixed rules for delay reasons | Same answer every time | Less nuance than a model |
+
 ## Order states
 PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED. Cancel only from PLACED or ACCEPTED.
 Only the payment webhook sets ACCEPTED. The order row is locked (FOR UPDATE) during a change.

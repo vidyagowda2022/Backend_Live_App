@@ -47,5 +47,35 @@ Admins cannot sign up. Promote a user in SQL:
 
 A message is sent when something changes. The stream ends on DELIVERED or CANCELLED.
 
-## AI use
-AI tools were used to write code and documents. The organisers told us this is allowed.
+## Test logins (demo accounts on the live server)
+| Role | name | password |
+|---|---|---|
+| customer | demo_customer | demo1234 |
+| restaurant | demo_restaurant | demo1234 |
+| rider | demo_rider | demo1234 |
+
+Log in at `POST /api/auth/login`, then use Authorize in /docs. The admin login is not
+published; admins are created in SQL as shown above.
+
+## Feature status
+| Feature | Status |
+|---|---|
+| M1 auth, roles, validation, one error format | Done |
+| M2 state machine, idempotent order creation | Done |
+| M3 rider locations (Redis GEO), 60s offline | Done |
+| M4 dispatch with 30s offers, safe in parallel | Done |
+| M5 live tracking with ETA (SSE) | Done (straight-line ETA) |
+| M6 signed, idempotent payment webhook | Done |
+| M7 AI support with a tool call, delay reasons | Done |
+| G1 integration tests for dispatch races | Done |
+| G2 simulator (200 orders, 100 riders) | Done |
+| Bonus: batching, surge, rate limiting | Not done |
+
+## AI usage log
+| Date | Tool | Used for |
+|---|---|---|
+| 26-27 Dec 2026 | Claude (Anthropic) | Wrote the application code, tests, simulator and these documents; gave setup and deployment steps |
+| 26-27 Dec 2026 | Us | Ran it locally, ran the tests and simulator, pushed to GitHub, deployed on Render and Neon |
+| Runtime | Gemini | Words the answers of /api/support/ask from tool results |
+
+The organisers told us AI tools are allowed.

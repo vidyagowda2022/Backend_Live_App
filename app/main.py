@@ -7,7 +7,7 @@ import asyncpg
 import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.dispatch import worker
@@ -32,6 +32,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Tomato Live", lifespan=lifespan)
 app.include_router(router, prefix="/api")
+
+
+@app.get("/", include_in_schema=False)
+def home():
+    return RedirectResponse("/docs")  # so the plain link also works
 
 
 # One consistent error shape for every failure
